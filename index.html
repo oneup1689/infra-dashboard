@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Балансы сервисов</title>
+<title>Балансы и доступность</title>
 <meta name="theme-color" content="#2563eb">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -115,6 +115,30 @@
     border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text);
   }
   .dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+  /* --- доступность --- */
+  .sec-title { font-size: 16px; font-weight: 600; margin: 26px 0 2px; }
+  .sec-sub { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
+  .tablewrap {
+    overflow-x: auto; background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; box-shadow: var(--shadow);
+  }
+  table.av { border-collapse: collapse; width: 100%; font-size: 13px; }
+  .av th {
+    font-weight: 600; font-size: 11px; color: var(--muted); padding: 8px 3px;
+    text-align: center; line-height: 1.2; vertical-align: bottom;
+  }
+  .av td { padding: 6px 3px; text-align: center; border-top: 1px solid var(--line); }
+  .av th:first-child, .av td:first-child { text-align: left; padding-left: 12px; min-width: 104px; }
+  .av th:not(:first-child), .av td:not(:first-child) { width: 54px; }
+  .av tr.grp td {
+    background: var(--chip); color: var(--muted); font-size: 11px; letter-spacing: .04em;
+    text-transform: uppercase; text-align: left; padding: 4px 12px; border-top: 1px solid var(--line);
+  }
+  .av small { display: block; font-weight: 400; color: var(--muted); font-size: 10px; margin-top: 1px; }
+  .av small.warn { color: var(--warn); }
+  .av small.bad { color: var(--error); font-weight: 600; }
+  .av td.dim .c { opacity: .35; }
+  .av .c { font-size: 15px; cursor: help; }
   .spin { animation: sp 1s linear infinite; }
   @keyframes sp { to { transform: rotate(360deg); } }
 </style>
@@ -122,7 +146,7 @@
 <body>
 <div class="wrap">
   <header>
-    <h1>Балансы сервисов</h1>
+    <h1>Балансы и доступность</h1>
     <button class="icon" id="refresh" title="Обновить">⟳</button>
     <button class="icon" id="settings" title="Настройки">⚙︎</button>
     <button class="primary" id="checkNow">Проверить сейчас</button>
@@ -132,6 +156,7 @@
 
   <div id="staleBox"></div>
   <div class="grid" id="cards"></div>
+  <div id="availBox"></div>
   <div id="emptyBox"></div>
 </div>
 
@@ -163,6 +188,9 @@
 <script>
 "use strict";
 const DATA_TITLE = "infra-monitor-data";
+const AVAIL_TITLE = "infra-monitor-avail";   // состояние доступности (отдельное сообщение в том же топике)
+const SITES_GROUP = "Наши сайты";
+const GROUP_ORDER = [SITES_GROUP, "Боты и сервисы", "Зависимости", "Сервер"];
 const LS_KEY = "infra_monitor_cfg";
 const REFRESH_MS = 15000;
 
@@ -251,6 +279,101 @@ function esc(s) {
   return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
 
+// --- доступность: таблица «проверка × точка наблюдения» ---
+const DOT = { ok: "🟢", warn: "🟠", error: "🔴", none: "—" };
+function hostOf(u) { return String(u).replace(/^https?:\/\//, "").replace(/[\/?#].*$/, ""); }
+function cell(cls, tip, dim) {
+  return `<td class="${dim ? "dim" : ""}"><span class="c" title="${esc(tip).replace(/\n/g, "&#10;")}">${DOT[cls]}</span></td>`;
+}
+// ячейка пробы: ok / 1 сбой (оранжевый) / 2+ подряд (красный) / проверки у этой пробы нет
+function probeCell(p, id) {
+  const c = p.c && id ? p.c[id] : null;
+  if (!c) return cell("none", "эта проверка на этом сервере не настроена");
+  const ok = c[0] === 1, fr = c[1] || 0, ms = c[2], detail = c[3];
+  const cls = ok ? "ok" : (fr >= 2 ? "error" : "warn");
+  const tip = [ok ? "отвечает" : (detail || "сбой"), ms !== null && ms !== undefined ? ms + " мс" : "",
+               ok ? "" : "сбоев подряд: " + fr, "проба: " + ago(p.at)].filter(Boolean).join(" · ");
+  return cell(cls, tip, p.stale);
+}
+// ячейка check-host: все узлы региона (ru / abroad) одной точкой, подробности по узлам — в подсказке
+function extCell(av, site, region, alerted) {
+  const r = (av.ext || {})[site];
+  if (!r) return cell("none", "check-host не проверял");
+  const meta = av.nodes || {};
+  const ns = Object.entries(r.n || {}).filter(([n]) => (meta[n] || [])[1] === region);
+  const known = ns.filter(([, v]) => v[0] !== null && v[0] !== undefined);
+  if (!known.length) return cell("none", "нет данных от check-host");
+  const bad = known.filter(([, v]) => v[0] === 0);
+  const tip = ns.map(([n, v]) => {
+    const city = (meta[n] || [n])[0];
+    if (v[0] === null || v[0] === undefined) return city + ": нет ответа";
+    return city + ": " + (v[0] === 1 ? (v[1] !== null ? v[1] + " мс" : "ок") + (v[2] ? " (HTTP " + v[2] + ")" : "") : "не открылся");
+  }).concat("проверено " + ago(r.at)).join("\n");
+  // красный — только когда монитор уже объявил проблему (сбой российского узла в двух прогонах подряд)
+  const cls = !bad.length ? "ok" : (region === "ru" && alerted.has("ext:" + site) ? "error" : "warn");
+  return cell(cls, tip);
+}
+function headHTML(name, sub, subCls) {
+  return `<th>${esc(name)}${sub ? `<small class="${subCls || ""}">${esc(sub)}</small>` : ""}</th>`;
+}
+
+function availHTML(av, alertedList) {
+  if (!av) return "";
+  const alerted = new Set(alertedList || []);
+  const ext = av.ext || {}, tls = av.tls || {};
+  const probes = Object.entries(av.probes || {});
+
+  // строки: проверки из каталога; сайты из check-host склеиваются с проверкой «Наши сайты» по имени хоста
+  const extByHost = {};
+  Object.keys(ext).forEach(s => { extByHost[hostOf(s)] = s; });
+  const used = new Set(), rows = [];
+  (av.checks || []).forEach(([id, label, group]) => {
+    const site = group === SITES_GROUP ? extByHost[label] : undefined;
+    if (site) used.add(site);
+    rows.push({ id, label, group, site });
+  });
+  Object.keys(ext).filter(s => !used.has(s)).forEach(s => rows.push({ id: null, label: hostOf(s), group: SITES_GROUP, site: s }));
+  if (!rows.length && !probes.length) return "";
+
+  const hasExt = Object.keys(ext).length > 0;
+  const extAt = hasExt ? Object.values(ext)[0].at : null;
+  let head = "<tr><th></th>";
+  probes.forEach(([, p]) => {
+    head += p.stale ? headHTML(p.label, "нет данных · " + (ago(p.at) || "никогда"), "bad")
+                    : headHTML(p.label, ago(p.at));
+  });
+  if (hasExt) {
+    head += headHTML("Россия", "check-host · " + ago(extAt)) + headHTML("Заграница", "check-host");
+  }
+  head += "</tr>";
+
+  const ncols = 1 + probes.length + (hasExt ? 2 : 0);
+  const groups = [...new Set(rows.map(r => r.group))]
+    .sort((a, b) => (GROUP_ORDER.indexOf(a) + 100) % 100 - (GROUP_ORDER.indexOf(b) + 100) % 100);
+  let body = "";
+  groups.forEach(g => {
+    body += `<tr class="grp"><td colspan="${ncols}">${esc(g || "Прочее")}</td></tr>`;
+    rows.filter(r => r.group === g).forEach(r => {
+      let label = esc(r.label);
+      if (r.site && tls[r.site] && tls[r.site][0] !== null && tls[r.site][0] !== undefined) {
+        const d = tls[r.site][0];
+        const cls = alerted.has("tls:" + r.site) ? "bad" : (d < 30 ? "warn" : "");
+        label += `<small class="${cls}" title="сертификат действует до ${esc(tls[r.site][1] || "?")}">TLS ещё ${d} дн.</small>`;
+      }
+      body += `<tr><td>${label}</td>`;
+      probes.forEach(([, p]) => { body += probeCell(p, r.id); });
+      if (hasExt) {
+        body += r.site ? extCell(av, r.site, "ru", alerted) + extCell(av, r.site, "abroad", alerted)
+                       : cell("none", "check-host проверяет только сайты") + cell("none", "check-host проверяет только сайты");
+      }
+      body += "</tr>";
+    });
+  });
+  return `<div class="sec-title">Доступность</div>
+    <div class="sec-sub">🟢 отвечает · 🟠 разовый сбой · 🔴 сбой подряд. Нажми/наведи на значок — подробности.</div>
+    <div class="tablewrap"><table class="av"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
+}
+
 async function load() {
   const c = cfg();
   if (!c.topic) { showEmpty(); return; }
@@ -260,23 +383,27 @@ async function load() {
     const r = await fetch(`${base}/${encodeURIComponent(c.topic)}/json?poll=1`, { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
     const text = await r.text();
-    let last = null;
+    let last = null, lastAvail = null;
     for (const line of text.split("\n")) {
       if (!line.trim()) continue;
       let m; try { m = JSON.parse(line); } catch { continue; }
       if (m.event === "message" && m.title === DATA_TITLE) last = m;
+      if (m.event === "message" && m.title === AVAIL_TITLE) lastAvail = m;
     }
     if (!last) { render(null, "Пока нет данных — дождись первого прогона монитора."); return; }
-    render(JSON.parse(last.message));
+    let avail = null;
+    try { avail = lastAvail ? JSON.parse(lastAvail.message) : null; } catch { avail = null; }
+    render(JSON.parse(last.message), undefined, avail);
   } catch (e) {
     $("status").textContent = "Не удалось получить данные: " + e.message;
   }
 }
 
-function render(payload, note) {
+function render(payload, note, avail) {
   $("emptyBox").innerHTML = "";
   if (!payload) {
     $("cards").innerHTML = "";
+    $("availBox").innerHTML = "";
     $("staleBox").innerHTML = "";
     $("costs").textContent = "";
     $("status").textContent = note || "";
@@ -284,14 +411,16 @@ function render(payload, note) {
   }
   const services = payload.services || [];
   $("cards").innerHTML = services.map(cardHTML).join("");
+  // доступность есть только в payload v3 и только если монитор прислал отдельное сообщение; иначе секция скрыта
+  $("availBox").innerHTML = payload.availability ? availHTML(avail, payload.alerted) : "";
   $("costs").textContent = costsText(services);
   const updated = ago(payload.generated_at);
   $("status").textContent = "Обновлено: " + updated;
-  // предупреждение об устаревших данных (прогон раз в 6 ч; >13 ч — что-то не так)
+  // предупреждение об устаревших данных (прогон раз в час; >4 ч — что-то не так)
   const t = Date.parse(payload.generated_at);
   const staleBox = $("staleBox");
-  if (!isNaN(t) && Date.now() - t > 13 * 3600 * 1000) {
-    staleBox.innerHTML = `<div class="stale">⚠️ Данные старше 13 часов (${updated}). Возможно, монитор не запускался — проверь GitHub Actions.</div>`;
+  if (!isNaN(t) && Date.now() - t > 4 * 3600 * 1000) {
+    staleBox.innerHTML = `<div class="stale">⚠️ Данные старше 4 часов (${updated}). Возможно, монитор не запускался — проверь GitHub Actions.</div>`;
   } else {
     staleBox.innerHTML = "";
   }
@@ -299,6 +428,7 @@ function render(payload, note) {
 
 function showEmpty() {
   $("cards").innerHTML = "";
+  $("availBox").innerHTML = "";
   $("staleBox").innerHTML = "";
   $("status").textContent = "";
   $("emptyBox").innerHTML = `<div class="empty">Не задан топик DATA.<br><br>
