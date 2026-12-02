@@ -495,13 +495,35 @@ async function load() {
       if (m.event === "message" && m.title === DATA_TITLE) last = m;
       if (m.event === "message" && m.title === AVAIL_TITLE) lastAvail = m;
     }
-    if (!last) { render(null, "Пока нет данных — дождись первого прогона монитора."); return; }
+    if (!last) {
+      // ntfy хранит сообщения ~12 ч: если прогонов дольше не было, показываем последнее сохранённое
+      const cached = loadCache(c.topic);
+      if (cached) { render(cached.payload, undefined, cached.avail); return; }
+      render(null, "Пока нет данных — дождись первого прогона монитора.");
+      return;
+    }
     let avail = null;
     try { avail = lastAvail ? JSON.parse(lastAvail.message) : null; } catch { avail = null; }
-    render(JSON.parse(last.message), undefined, avail);
+    const payload = JSON.parse(last.message);
+    saveCache(c.topic, payload, avail);
+    render(payload, undefined, avail);
   } catch (e) {
-    $("status").textContent = "Не удалось получить данные: " + e.message;
+    const cached = loadCache(c.topic);
+    if (cached) render(cached.payload, undefined, cached.avail);
+    $("status").textContent = "Не удалось получить данные: " + e.message + (cached ? " · показаны сохранённые" : "");
   }
+}
+
+// последний полученный снимок — в этом браузере, только для того же топика
+const CACHE_KEY = "infra_monitor_last";
+function saveCache(topic, payload, avail) {
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify({ topic, payload, avail })); } catch {}
+}
+function loadCache(topic) {
+  try {
+    const x = JSON.parse(localStorage.getItem(CACHE_KEY));
+    return x && x.topic === topic && x.payload ? x : null;
+  } catch { return null; }
 }
 
 function render(payload, note, avail) {
@@ -525,7 +547,7 @@ function render(payload, note, avail) {
   const t = Date.parse(payload.generated_at);
   const staleBox = $("staleBox");
   if (!isNaN(t) && Date.now() - t > 4 * 3600 * 1000) {
-    staleBox.innerHTML = `<div class="stale">⚠️ Данные старше 4 часов (${updated}). Возможно, монитор не запускался — проверь GitHub Actions.</div>`;
+    staleBox.innerHTML = `<div class="stale">⚠️ Данные старше 4 часов (${updated}). Монитор давно не запускался — проверь задание в cron-job.org и GitHub Actions.</div>`;
   } else {
     staleBox.innerHTML = "";
   }
